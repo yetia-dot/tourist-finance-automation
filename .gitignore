@@ -12,3 +12,7 @@ data/exports/*
 !data/receipts/.gitkeep
 !data/exports/.gitkeep
 .DS_Store
+
+# Local test DBs and receipt assets
+data/tg_test.sqlite3*
+data/tg_test_receipts/

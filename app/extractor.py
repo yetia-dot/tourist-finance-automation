@@ -9,9 +9,10 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pdfplumber
-import pytesseract
 from PIL import Image, ImageOps
+from rapidocr_onnxruntime import RapidOCR
 
 from app import config
 from app.et_calendar import to_et_date
@@ -21,25 +22,40 @@ log = logging.getLogger(__name__)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
+_OCR_ENGINE: RapidOCR | None = None
+
 # ---------------------------------------------------------------- extraction
 
 
-def _preprocess(img: Image.Image) -> Image.Image:
-    img = ImageOps.exif_transpose(img).convert("L")
-    img = ImageOps.autocontrast(img)
-    if max(img.size) < 1200:  # small screenshots OCR better upscaled
-        img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
-    return img
+def _get_ocr_engine() -> RapidOCR:
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        _OCR_ENGINE = RapidOCR()
+    return _OCR_ENGINE
+
+
+def _preprocess_for_ocr(img: Image.Image) -> np.ndarray:
+    im = ImageOps.exif_transpose(img).convert("RGB")
+    if max(im.size) < 1200:  # small screenshots OCR better upscaled
+        im = im.resize((im.width * 2, im.height * 2), Image.LANCZOS)
+    return np.asarray(im)
 
 
 def _ocr(path: Path) -> tuple[str, list[str]]:
     with Image.open(path) as im:
-        img = _preprocess(im)
-    try:
-        return pytesseract.image_to_string(img, lang=config.TESSERACT_LANGS), []
-    except pytesseract.TesseractError as exc:  # e.g. amh traineddata missing
-        text = pytesseract.image_to_string(img, lang="eng")
-        return text, [f"OCR with '{config.TESSERACT_LANGS}' failed ({exc}); used 'eng' only."]
+        arr = _preprocess_for_ocr(im)
+
+    engine = _get_ocr_engine()
+    result, _ = engine(arr)
+    if not result:
+        return "", ["RapidOCR detected no text in the image."]
+
+    lines = [
+        str(item[1]).strip()
+        for item in result
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]).strip()
+    ]
+    return "\n".join(lines), []
 
 
 def extract_text(path: Path) -> tuple[str | None, list[str]]:
@@ -54,11 +70,9 @@ def extract_text(path: Path) -> tuple[str | None, list[str]]:
             text, notes = _ocr(path)
         else:
             return None, [f"Unsupported file type '{ext}'; manual review needed."]
-    except pytesseract.TesseractNotFoundError:
-        return None, ["Tesseract is not installed or not on PATH; OCR skipped."]
     except OSError as exc:
         return None, [f"Could not read receipt file {path.name}: {exc}"]
-    except Exception as exc:  # corrupt PDF/image etc.
+    except Exception as exc:  # corrupt PDF/image, missing runtime, etc.
         return None, [f"Text extraction failed for {path.name}: {exc}"]
     text = (text or "").strip()
     if not text:
@@ -68,13 +82,23 @@ def extract_text(path: Path) -> tuple[str | None, list[str]]:
 
 # ------------------------------------------------------------------- parsing
 
-_FT_TT = re.compile(r"\b((?:FT|TT)\d{2}[A-Z0-9]{6,12})\b", re.I)
-_TXN_LABEL = re.compile(
-    r"\b(?:transaction\s*(?:id|no\.?|number|ref(?:erence)?)|reference\s*(?:no\.?|number|id)?"
+# CBE transaction IDs start with FT and have a total length of 12 characters (FT + 10 chars).
+_CBE_FT_12 = re.compile(r"(?<![A-Z0-9])(FT[A-Z0-9]{10})(?![A-Z0-9])", re.I)
+# Fallback for longer/TT transfer codes if ever encountered.
+_FT_TT_FALLBACK = re.compile(r"(?<![A-Z0-9])((?:FT|TT)[A-Z0-9]{8,18})(?![A-Z0-9])", re.I)
+
+_TXN_LABEL_SAME_LINE = re.compile(
+    r"(?:transaction\s*(?:id|no\.?|number|ref(?:erence)?)|reference\s*(?:no\.?|number|id)?"
     r"|ref\.?\s*(?:no\.?|number)?|receipt\s*(?:no\.?|number)|invoice\s*(?:no\.?|number)"
-    r"|የግብይት\s*ቁጥር|የክፍያ\s*ቁጥር|ደረሰኝ\s*ቁጥር)\s*[:#\-]?\s*([A-Z0-9]{8,20})\b",
+    r"|የግብይት\s*ቁጥር|የክፍያ\s*ቁጥር|ደረሰኝ\s*ቁጥር)\s*[:#\-]?\s*([A-Z0-9]{6,24})",
     re.I,
 )
+_TXN_LABEL_ONLY = re.compile(
+    r"^\s*(?:transaction\s*(?:id|no\.?|number|ref(?:erence)?)|reference\s*(?:no\.?|number|id)?"
+    r"|receipt\s*(?:no\.?|number)|invoice\s*(?:no\.?|number)|የግብይት\s*ቁጥር|የክፍያ\s*ቁጥር)\s*[:#\-]?\s*$",
+    re.I,
+)
+_TXN_VALUE_LINE = re.compile(r"^\s*([A-Z0-9]{6,24})\s*$", re.I)
 
 _N = r"(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)"
 _AMOUNT_RXS = [
@@ -96,12 +120,14 @@ for _i, _name in enumerate(
     _MONTHS[_name] = _MONTHS[_name[:3]] = _i
 _MONTHS["sept"] = 9
 
-_T = r"(?:[ T,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?"
+_T = r"(?:[\s,T]*(?:at)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?)?"
+_VAT_REG_CONTEXT = re.compile(r"vat\s*registration(?:\s*date)?", re.I)
+_TXN_TIME_PREFIX = r"(?:transaction\s*time\s*[:\-]?\s*)?"
 _DATE_RXS = [
-    ("ymd", re.compile(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})" + _T)),
-    ("dmy", re.compile(r"\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})" + _T)),
-    ("dMy", re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?[-\s,]+([A-Za-z]{3,9})\.?[-\s,]+(\d{4})" + _T)),
-    ("Mdy", re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})" + _T)),
+    ("ymd", re.compile(_TXN_TIME_PREFIX + r"(?<!\d)(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})" + _T, re.I)),
+    ("dmy", re.compile(_TXN_TIME_PREFIX + r"(?<!\d)(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})" + _T, re.I)),
+    ("dMy", re.compile(_TXN_TIME_PREFIX + r"(?<!\d)(\d{1,2})(?:st|nd|rd|th)?[-\s,]+([A-Za-z]{3,9})\.?[-\s,]+(\d{4})" + _T, re.I)),
+    ("Mdy", re.compile(_TXN_TIME_PREFIX + r"(?:(?:on|at|date\s*[:\-]?)\s*)?([A-Za-z]{3,9})\.?\s*(\d{1,2})(?:st|nd|rd|th)?,?\s*(\d{4})" + _T, re.I)),
 ]
 
 _REMARK = re.compile(
@@ -121,13 +147,32 @@ _NAME_LABEL = re.compile(
 
 
 def parse_transaction_id(text: str) -> str | None:
-    m = _FT_TT.search(text)
+    # 1. Exact 12-character CBE FT code (FT + 10 alphanumeric characters).
+    m = _CBE_FT_12.search(text.upper())
     if m:
         return m.group(1).upper()
-    for m in _TXN_LABEL.finditer(text):
-        val = m.group(1).upper()
+
+    # 2. Explicit label such as "Transaction number: ..." (Telebirr / bank slips).
+    for m in _TXN_LABEL_SAME_LINE.finditer(text):
+        val = m.group(1).strip().upper()
         if any(c.isdigit() for c in val):
             return val
+
+    # 3. Label on one line ("Transaction number") and value on the next line.
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for idx, ln in enumerate(lines[:-1]):
+        if _TXN_LABEL_ONLY.match(ln):
+            nxt_m = _TXN_VALUE_LINE.match(lines[idx + 1])
+            if nxt_m:
+                val = nxt_m.group(1).strip().upper()
+                if any(c.isdigit() for c in val):
+                    return val
+
+    # 4. Fallback for non-12 FT/TT transfer codes.
+    fb = _FT_TT_FALLBACK.search(text.upper())
+    if fb:
+        return fb.group(1).upper()
+
     return None
 
 
@@ -170,20 +215,21 @@ def _to_dt(kind: str, g: tuple) -> datetime | None:
 
 
 def parse_paid_at(text: str) -> datetime | None:
-    """Earliest parseable Gregorian date in the text (bank slips are day-first)."""
+    """Earliest parseable Gregorian (GC) payment date in the text (skips VAT registration dates)."""
     hits: list[tuple[int, datetime]] = []
     for kind, rx in _DATE_RXS:
         for m in rx.finditer(text):
+            ctx = text[max(0, m.start() - 45) : min(len(text), m.end() + 20)]
+            if _VAT_REG_CONTEXT.search(ctx):
+                continue
             dt = _to_dt(kind, m.groups())
             if dt:
                 hits.append((m.start(), dt))
     return min(hits, key=lambda h: h[0])[1] if hits else None
-
-
 def resolve_receipt_unit(
     text: str | None, caption: str | None, linked_text: str | None, hint: str | None
 ) -> tuple[str | None, list[str]]:
-    """Remark/reason on the receipt wins, then caption/linked_text. Never guesses."""
+    """Remark/reason/note on the receipt wins, then caption/linked_text. Never guesses."""
     notes: list[str] = []
     remark_units: dict[str, None] = {}
     for m in _REMARK.finditer(text or ""):
