@@ -323,6 +323,7 @@ def main() -> None:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if not config.TELEGRAM_BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set (see .env)")
+    config.ensure_dirs()
     conn = db.connect()
     db.init_db(conn)
     app = build_application(conn)

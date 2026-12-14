@@ -1,13 +1,11 @@
-python-dotenv>=1.0
-tzdata>=2024.1
-openpyxl>=3.1
-pdfplumber>=0.11
-pytesseract>=0.3.10
-Pillow>=10.0
-python-telegram-bot>=21.0
-fastapi>=0.110
-uvicorn[standard]>=0.29
-jinja2>=3.1
-python-multipart>=0.0.9
-pytest>=8.0
-openpyxl>=3.1
+# Runtime dependencies (everything the app imports). Pinned for reproducible deploys.
+# Python 3.12 is required: rapidocr-onnxruntime has no wheels for 3.13+.
+python-dotenv==1.2.4
+tzdata==2026.6
+Pillow==13.0.0
+numpy==2.5.5
+pdfplumber==0.11.11
+rapidocr-onnxruntime==1.4.4   # pulls opencv-python; the Dockerfile swaps in opencv-python-headless
+python-telegram-bot==22.8
+# Not needed today (web UI is stdlib http.server; exports are CSV): fastapi, uvicorn,
+# jinja2, python-multipart, openpyxl, pytesseract. Re-add openpyxl with the Excel exporter.

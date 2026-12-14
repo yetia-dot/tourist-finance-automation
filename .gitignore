@@ -1,19 +1,28 @@
+# Secrets: never commit real credentials
 .env
-.env.example
+.env.*
+!.env.example
+
+# Python / tooling
 .venv/
 venv/
 __pycache__/
 *.pyc
 .pytest_cache/
-*.db
-*.db-wal
-*.db-shm
+.DS_Store
+
+# Runtime data (receipts, database, exports, backups) must never reach git.
+# Directory skeleton is kept via .gitkeep files only.
+data/*
+!data/receipts
+!data/exports
 data/receipts/*
 data/exports/*
 !data/receipts/.gitkeep
 !data/exports/.gitkeep
-.DS_Store
-
-# Local test DBs and receipt assets
-data/tg_test.sqlite3*
-data/tg_test_receipts/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

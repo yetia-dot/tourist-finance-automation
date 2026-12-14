@@ -111,14 +111,20 @@ CREATE TABLE IF NOT EXISTS unpaid_snapshots (
 
 
 def connect(path: str | Path | None = None) -> sqlite3.Connection:
+    """Open a connection. File databases use WAL + busy_timeout so the listener,
+    extractor worker and web UI can share one DB without 'database is locked'.
+    """
     target = str(path if path is not None else config.DB_PATH)
+    timeout_ms = config.SQLITE_BUSY_TIMEOUT_MS
     if target != ":memory:":
         Path(target).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=timeout_ms / 1000)
     conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {int(timeout_ms)}")
     conn.execute("PRAGMA foreign_keys = ON")
     if target != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")  # safe with WAL, far fewer fsyncs
     return conn
 
 

@@ -5,6 +5,7 @@ import logging
 import re
 import sqlite3
 import sys
+import threading
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,9 @@ log = logging.getLogger(__name__)
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 _OCR_ENGINE: RapidOCR | None = None
+# Serialises batch runs inside one process (background worker vs. the UI's
+# "Run extractor" button) so two threads never process the same receipts.
+_BATCH_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------- extraction
 
@@ -401,6 +405,11 @@ def process_receipt(conn: sqlite3.Connection, row: dict) -> str:
 
 def process_pending_receipts(conn: sqlite3.Connection) -> Counter:
     """Process every PENDING receipt; returns Counter of resulting statuses."""
+    with _BATCH_LOCK:
+        return _process_pending(conn)
+
+
+def _process_pending(conn: sqlite3.Connection) -> Counter:
     cur = conn.execute("SELECT * FROM receipts WHERE status = 'PENDING' ORDER BY id")
     names = [d[0] for d in cur.description]
     rows = [dict(zip(names, r)) for r in cur.fetchall()]
@@ -432,6 +441,7 @@ def _open_connection() -> sqlite3.Connection:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    config.ensure_dirs()
     conn = _open_connection()
     try:
         stats = process_pending_receipts(conn)

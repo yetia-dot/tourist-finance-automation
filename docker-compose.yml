@@ -1,0 +1,15 @@
+# VPS / local-Docker deployment:  cp .env.example .env  (fill it in)  &&  docker compose up -d --build
+services:
+  building-finance:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      WEB_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:8000:8000"   # loopback only: put Caddy/nginx (HTTPS) in front, or use an SSH tunnel
+    volumes:
+      - building_data:/data
+volumes:
+  building_data:

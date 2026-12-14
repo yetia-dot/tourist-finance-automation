@@ -52,6 +52,11 @@ def _prune(dest_dir: Path, keep: int) -> list[Path]:
     return stale
 
 
+def prune_backups(dest_dir: str | Path, keep: int) -> list[Path]:
+    """Delete all but the newest `keep` backups (keep <= 0 keeps everything)."""
+    return _prune(Path(dest_dir), keep)
+
+
 def _open_conn() -> sqlite3.Connection:
     from app import config, db
 
@@ -73,7 +78,7 @@ def _default_backup_dir() -> Path:
 
     for n in ("BACKUP_DIR", "BACKUPS_DIR"):
         if hasattr(config, n):
-            return Path(getattr(config, n))
+            return Path(getattr(config, n))  # config.BACKUP_DIR defaults to <DATA_DIR>/backups
     base = getattr(config, "BASE_DIR", None) or getattr(config, "DATA_DIR", None) or Path.cwd()
     return Path(base) / "backups"
 

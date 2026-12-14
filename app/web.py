@@ -1,7 +1,14 @@
-"""Local accountant UI. Stdlib only, bound to 127.0.0.1. Run: python -m app.web"""
+"""Accountant review UI. Stdlib only. Run: python -m app.web
+
+Defaults to 127.0.0.1 with no login (local use). Any other bind address (WEB_HOST)
+requires WEB_PASSWORD and enables HTTP Basic auth; terminate TLS in front of it
+(Railway/Render/Caddy/nginx). GET /healthz is unauthenticated for platform probes.
+"""
 from __future__ import annotations
 
+import base64
 import dataclasses
+import hmac
 import html
 import mimetypes
 import sqlite3
@@ -10,17 +17,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-from app import billing, db
+from app import billing, config, db
 from app.billing import BillingError
 from app.config import RECEIPTS_DIR
 from app.et_calendar import et_today
 from app.extractor import process_pending_receipts
 
-HOST, PORT = "127.0.0.1", 8000
+HOST, PORT = config.WEB_HOST, config.WEB_PORT
 QUEUE_STATUSES = ("NEEDS_REVIEW", "MISMATCH_CHECK", "DUPLICATE_WARNING", "PENDING")
 FIELDS = ("unit_no", "amount", "transaction_id", "paid_et_date", "telegram_sent_et_date",
           "receiver_account", "receiver_name", "linked_text", "review_notes")
-ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+ALLOWED_HOSTS = LOOPBACK_HOSTS  # backwards-compatible alias
 e = html.escape
 
 
@@ -108,9 +116,24 @@ def _receipt_card(r: dict, default_year: str, default_month: str) -> str:
 
 class App:
     def __init__(self, connect_fn: Callable[[], sqlite3.Connection] = _open,
-                 receipts_dir: Path | str = RECEIPTS_DIR):
+                 receipts_dir: Path | str = RECEIPTS_DIR, *,
+                 username: str | None = None, password: str | None = None,
+                 allowed_hosts=None):
         self.connect_fn = connect_fn
         self.receipts_dir = Path(receipts_dir)
+        self.username = config.WEB_USERNAME if username is None else username
+        self.password = config.WEB_PASSWORD if password is None else password
+        self.allowed_hosts = (config.WEB_ALLOWED_HOSTS if allowed_hosts is None
+                              else frozenset(h.strip().lower() for h in allowed_hosts))
+        self.any_host = False  # set by make_server when bound beyond loopback with no allow-list
+
+    def host_allowed(self, host: str | None) -> bool:
+        host = (host or "").strip().lower()
+        if host in LOOPBACK_HOSTS:
+            return True
+        if self.allowed_hosts:
+            return host in self.allowed_hosts
+        return self.any_host
 
     # ---------- views ----------
     def queue(self, conn, msg="", kind="ok") -> str:
@@ -151,22 +174,54 @@ def make_handler(app: App):
             pass
 
         # ---- helpers ----
+        def _authorized(self) -> bool:
+            if not app.password:
+                return True
+            scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
+            if scheme.lower() != "basic":
+                return False
+            try:
+                user, _, pw = base64.b64decode(token.strip()).decode("utf-8").partition(":")
+            except Exception:
+                return False
+            ok_user = hmac.compare_digest(user.encode(), app.username.encode())
+            ok_pw = hmac.compare_digest(pw.encode(), app.password.encode())
+            return ok_user and ok_pw
+
         def _guard(self) -> bool:
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-            if host not in ALLOWED_HOSTS:
+            if not app.host_allowed(host):
                 self._send(403, "Forbidden host")
                 return False
+            if not self._authorized():
+                self._send(401, "Authentication required",
+                           headers={"WWW-Authenticate": 'Basic realm="Building Finance", charset="UTF-8"'})
+                return False
             origin = self.headers.get("Origin")
-            if self.command == "POST" and origin and urlparse(origin).hostname not in ALLOWED_HOSTS:
+            if self.command == "POST" and origin and not app.host_allowed(urlparse(origin).hostname):
                 self._send(403, "Forbidden origin")
                 return False
             return True
+
+        def _healthz(self):
+            """Unauthenticated liveness/readiness probe: proves the DB is reachable."""
+            try:
+                conn = app.connect_fn()
+                try:
+                    conn.execute("SELECT 1").fetchone()
+                finally:
+                    conn.close()
+            except Exception:
+                return self._send(503, "db unavailable", "text/plain; charset=utf-8")
+            self._send(200, "ok", "text/plain; charset=utf-8")
 
         def _send(self, code: int, body: str | bytes, ctype="text/html; charset=utf-8", headers=None):
             data = body.encode() if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -186,9 +241,11 @@ def make_handler(app: App):
 
         # ---- GET ----
         def do_GET(self):
+            url = urlparse(self.path)
+            if url.path == "/healthz":
+                return self._healthz()
             if not self._guard():
                 return
-            url = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             msg, kind = q.get("msg", ""), q.get("kind", "ok")
             conn = app.connect_fn()
@@ -313,12 +370,18 @@ def make_handler(app: App):
 
 
 def make_server(app: App | None = None, host: str = HOST, port: int = PORT) -> ThreadingHTTPServer:
-    if host not in ALLOWED_HOSTS:
-        raise ValueError("web UI must bind to 127.0.0.1 only")
-    return ThreadingHTTPServer((host, port), make_handler(app or App()))
+    app = app or App()
+    if host not in LOOPBACK_HOSTS:
+        if not app.password:
+            raise ValueError(
+                f"refusing to bind {host!r} without a password: set WEB_PASSWORD "
+                "(or bind WEB_HOST=127.0.0.1 for local-only use)")
+        app.any_host = True
+    return ThreadingHTTPServer((host, port), make_handler(app))
 
 
 def main() -> None:
+    config.ensure_dirs()
     conn = _open()
     db.init_db(conn)
     conn.commit()
