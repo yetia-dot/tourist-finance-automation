@@ -21,7 +21,9 @@ _CFG_KEYS = ("DATA_DIR", "DB_PATH", "RECEIPTS_DIR", "EXPORTS_DIR", "BACKUP_DIR",
 
 def _cfg(**env) -> dict:
     """Evaluate app.config in a clean subprocess so module state never leaks between tests."""
-    clean = {k: v for k, v in os.environ.items() if k not in _CFG_KEYS}
+    clean = dict(os.environ)
+    for k in _CFG_KEYS:
+        clean[k] = ""
     clean.update(env)
     code = ("import json; from app import config as c; "
             "print(json.dumps({k: str(getattr(c, k)) for k in "
