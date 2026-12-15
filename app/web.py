@@ -10,14 +10,17 @@ import base64
 import dataclasses
 import hmac
 import html
+import math
 import mimetypes
+import re
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-from app import billing, config, db
+from app import billing, config, db, units, web_ui
 from app.billing import BillingError
 from app.config import RECEIPTS_DIR
 from app.et_calendar import et_today
@@ -68,50 +71,78 @@ def _table(rows: list[dict]) -> str:
     return f"<table><tr>{head}</tr>{body}</table>"
 
 
-CSS = """body{font-family:sans-serif;margin:1.5rem;max-width:1200px}
-table{border-collapse:collapse;margin:.5rem 0}td,th{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}
-.card{border:1px solid #bbb;padding:.8rem;margin:1rem 0;border-radius:6px}
-.ok{background:#e6f6e6;padding:.5rem}.err{background:#fde8e8;padding:.5rem}
-img{max-width:260px;max-height:260px;display:block;margin:.3rem 0}
-form.inline{display:inline}label{margin-right:.8rem}input[type=text]{width:9rem}"""
+CSS = web_ui.CSS          # kept for backwards compatibility
+_page = web_ui.page
+
+# Columns a reviewer may edit from the verification form. Names are interpolated into SQL,
+# so they must only ever come from this fixed tuple, never from request data.
+EDIT_FIELDS = ("unit_no", "amount", "transaction_id", "paid_et_date",
+               "receiver_account", "receiver_name", "review_notes")
+CONFIRM_EDIT_FIELDS = ("amount", "transaction_id", "receiver_account", "receiver_name",
+                       "review_notes")  # unit_no / paid_et_date are applied by confirm_receipt
+EDITABLE_STATUSES = tuple(sorted(web_ui.EDITABLE_STATUSES))
+MAX_FIELD_CHARS, MAX_NOTE_CHARS = 200, 4000
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ET_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
 
-def _page(title: str, body: str, msg: str = "", kind: str = "ok") -> str:
-    banner = f'<div class="{"err" if kind == "err" else "ok"}">{e(msg)}</div>' if msg else ""
-    return (f"<!doctype html><html><head><meta charset='utf-8'><title>{e(title)}</title>"
-            f"<style>{CSS}</style></head><body><nav><a href='/'>Review queue</a> | "
-            f"<a href='/balances'>Balances &amp; exports</a></nav><h1>{e(title)}</h1>"
-            f"{banner}{body}</body></html>")
+def _clean(value: str, limit: int, *, multiline: bool = False) -> str:
+    """NFC-normalise, drop control chars, normalise newlines. Ethiopic text is kept verbatim."""
+    v = unicodedata.normalize("NFC", (value or "").replace("\r\n", "\n").replace("\r", "\n"))
+    v = _CTRL.sub("", v)
+    v = v.strip() if multiline else " ".join(v.split())
+    if len(v) > limit:
+        raise ValueError(f"text too long ({len(v)} > {limit} characters)")
+    return v
 
 
-def _receipt_card(r: dict, default_year: str, default_month: str) -> str:
-    rid = r["id"]
-    fp = r.get("file_path") or ""
-    preview = ""
-    if fp:
-        link = f"/receipts/{rid}/file"
-        if (mimetypes.guess_type(fp)[0] or "").startswith("image/"):
-            preview = f"<a href='{link}'><img src='{link}' alt='receipt {rid}'></a>"
+def _parse_edits(form: Mapping[str, str], keys=EDIT_FIELDS) -> dict:
+    """Validate only the editable fields present in the form -> {column: value | None}."""
+    out: dict = {}
+    for k in keys:
+        if k not in form:
+            continue
+        if k == "review_notes":
+            out[k] = _clean(form[k], MAX_NOTE_CHARS, multiline=True) or None
+            continue
+        raw = _clean(form[k], MAX_FIELD_CHARS)
+        if not raw:
+            out[k] = None
+        elif k == "unit_no":
+            unit = units.normalize_unit(raw)
+            if unit is None:
+                raise ValueError(f"{raw!r} is not a valid unit number")
+            out[k] = unit
+        elif k == "amount":
+            txt = re.sub(r"(?i)\s*etb\s*|,", "", raw).replace(" ", "")
+            try:
+                amount = float(txt)
+            except ValueError:
+                raise ValueError(f"amount {raw!r} is not a number") from None
+            if not math.isfinite(amount) or not 0 < amount < 1e9:
+                raise ValueError("amount must be greater than 0")
+            out[k] = amount
+        elif k == "paid_et_date":
+            m = _ET_DATE.match(raw)
+            ok = bool(m) and 1 <= int(m[2]) <= 13 and 1 <= int(m[3]) <= (6 if int(m[2]) == 13 else 30)
+            if not ok:
+                raise ValueError("payment date must be a valid Ethiopian date, YYYY-MM-DD")
+            out[k] = raw
         else:
-            preview = f"<a href='{link}' target='_blank'>Open file ({e(fp)})</a>"
-    rows = "".join(f"<tr><th>{f}</th><td>{e(str(r.get(f) if r.get(f) is not None else ''))}</td></tr>"
-                   for f in FIELDS)
-    val = lambda k: e(str(r.get(k) or ""))  # noqa: E731
-    return f"""<div class="card"><h3>Receipt #{rid} — {e(str(r.get('status')))}</h3>{preview}
-<table>{rows}</table>
-<form method="post" action="/receipts/{rid}/confirm">
-<label>Unit <input type="text" name="unit_no" value="{val('unit_no')}" required></label>
-<label>Paid ET date <input type="text" name="paid_et_date" value="{val('paid_et_date')}" placeholder="YYYY-MM-DD" required></label>
-<label>ET year <input type="text" name="et_year" size="5" value="{e(default_year)}" required></label>
-<label>ET month <input type="text" name="et_month" size="3" value="{e(default_month)}" required></label><br>
-<label>Reviewer <input type="text" name="reviewer" required></label>
-<label>Note <input type="text" name="note"></label>
-<label><input type="checkbox" name="override_duplicate" value="1"> Override duplicate</label>
-<button type="submit">Confirm</button></form>
-<form method="post" action="/receipts/{rid}/reject">
-<label>Reason <input type="text" name="reason" required></label>
-<label>Reviewer <input type="text" name="reviewer"></label>
-<button type="submit">Reject</button></form></div>"""
+            out[k] = raw
+    return out
+
+
+def _apply_edits(conn: sqlite3.Connection, rid: int, edits: dict) -> None:
+    if not edits:
+        return
+    assert set(edits) <= set(EDIT_FIELDS)
+    sets = ", ".join(f"{col} = ?" for col in edits)
+    ph = ",".join("?" * len(EDITABLE_STATUSES))
+    cur = conn.execute(f"UPDATE receipts SET {sets} WHERE id = ? AND status IN ({ph})",
+                       (*edits.values(), rid, *EDITABLE_STATUSES))
+    if cur.rowcount == 0:
+        raise ValueError(f"receipt #{rid} not found or not editable in its current status")
 
 
 class App:
@@ -135,6 +166,47 @@ class App:
             return host in self.allowed_hosts
         return self.any_host
 
+    # ---------- receipt files ----------
+    def resolve_receipt_file(self, file_path) -> Path | None:
+        """Resolve a DB-stored file name to a real file strictly inside receipts_dir.
+
+        Returns None for empty, absolute, '..'-escaping, symlink-escaping, NUL-containing or
+        non-file paths. Every read of a receipt file (page preview AND /file route) goes here.
+        """
+        if not file_path:
+            return None
+        try:
+            base = self.receipts_dir.resolve()
+            path = (base / str(file_path)).resolve()
+        except (OSError, ValueError):
+            return None
+        if base not in path.parents or not path.is_file():
+            return None
+        return path
+
+    def preview_kind(self, file_path) -> str:
+        path = self.resolve_receipt_file(file_path)
+        if path is None:
+            return "missing"
+        ctype = mimetypes.guess_type(path.name)[0] or ""
+        if ctype == "application/pdf":
+            return "pdf"
+        if ctype.startswith("image/") and ctype != "image/svg+xml":
+            return "image"
+        return "other"
+
+    @staticmethod
+    def _tenant_name(conn, unit_no) -> str:
+        if not unit_no:
+            return ""
+        try:
+            row = conn.execute(
+                "SELECT r.full_name FROM residencies x JOIN residents r ON r.id = x.resident_id "
+                "WHERE x.unit_no = ? AND x.is_active = 1", (str(unit_no),)).fetchone()
+        except sqlite3.Error:
+            return ""
+        return (row[0] or "") if row else ""
+
     # ---------- views ----------
     def queue(self, conn, msg="", kind="ok") -> str:
         ph = ",".join("?" * len(QUEUE_STATUSES))
@@ -146,8 +218,12 @@ class App:
                 f"({pending} pending)</button></form>")
         for st in QUEUE_STATUSES:
             group = [r for r in rows if r["status"] == st]
-            body += f"<h2>{st} ({len(group)})</h2>"
-            body += "".join(_receipt_card(r, y, m) for r in group) or "<p><em>None.</em></p>"
+            body += f"<h2 id='{st}'>{st} ({len(group)})</h2>"
+            body += "".join(
+                web_ui.receipt_card(r, preview_kind=self.preview_kind(r.get("file_path")),
+                                    tenant=self._tenant_name(conn, r.get("unit_no")),
+                                    default_year=y, default_month=m)
+                for r in group) or "<p><em>None.</em></p>"
         return _page("Review queue", body, msg, kind)
 
     def balances(self, conn, unit: str = "", msg="", kind="ok") -> str:
@@ -227,10 +303,11 @@ def make_handler(app: App):
             self.end_headers()
             self.wfile.write(data)
 
-        def _redirect(self, path: str, msg: str, kind: str = "ok"):
+        def _redirect(self, path: str, msg: str, kind: str = "ok", anchor: str = ""):
             sep = "&" if "?" in path else "?"
+            frag = f"#{quote(anchor)}" if anchor else ""
             self.send_response(303)
-            self.send_header("Location", f"{path}{sep}{urlencode({'msg': msg, 'kind': kind})}")
+            self.send_header("Location", f"{path}{sep}{urlencode({'msg': msg, 'kind': kind})}{frag}")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -265,12 +342,14 @@ def make_handler(app: App):
             row = conn.execute("SELECT file_path FROM receipts WHERE id=?", (rid,)).fetchone()
             if not row or not row[0]:
                 return self._send(404, "No file")
-            base = app.receipts_dir.resolve()
-            path = (base / row[0]).resolve()
-            if base not in path.parents or not path.is_file():
+            path = app.resolve_receipt_file(row[0])
+            if path is None:
                 return self._send(404, "File not found")
             ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            self._send(200, path.read_bytes(), ctype, {"X-Content-Type-Options": "nosniff"})
+            headers = {"X-Content-Type-Options": "nosniff"}
+            if app.preview_kind(row[0]) == "other":  # never render html/svg/etc. same-origin
+                headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(path.name)}"
+            self._send(200, path.read_bytes(), ctype, headers)
 
         # ---- POST ----
         def do_POST(self):
@@ -297,6 +376,8 @@ def make_handler(app: App):
                 parts = path.strip("/").split("/")
                 if len(parts) == 3 and parts[0] == "receipts" and parts[1].isdigit():
                     rid = int(parts[1])
+                    if parts[2] == "save":
+                        return self._save(conn, rid, form)
                     if parts[2] == "confirm":
                         return self._confirm(conn, rid, form)
                     if parts[2] == "reject":
@@ -313,8 +394,39 @@ def make_handler(app: App):
                 return self._redirect("/", f"Extractor failed: {exc}", "err")
             self._redirect("/", f"Extractor finished: {result}")
 
-        def _confirm(self, conn, rid: int, f: dict):
+        def _save(self, conn, rid: int, f: dict):
+            anchor = f"receipt-{rid}"
             try:
+                edits = _parse_edits(f, EDIT_FIELDS)
+                if not edits:
+                    return self._redirect("/", f"Receipt #{rid}: nothing to save.", "err", anchor)
+                _apply_edits(conn, rid, edits)
+                conn.commit()
+            except ValueError as exc:
+                conn.rollback()
+                return self._redirect("/", f"Receipt #{rid} not saved: {exc}", "err", anchor)
+            except sqlite3.IntegrityError as exc:
+                conn.rollback()
+                return self._redirect("/", f"Receipt #{rid} not saved: {exc}", "err", anchor)
+            msg = f"Receipt #{rid} saved."
+            txn = edits.get("transaction_id")
+            if txn:
+                dups = [d[0] for d in conn.execute(
+                    "SELECT id FROM receipts WHERE transaction_id = ? AND id <> ? AND status <> 'REJECTED'",
+                    (txn, rid))]
+                if dups:
+                    msg += f" Warning: transaction reference also on receipt(s) {dups}."
+            self._redirect("/", msg, "ok", anchor)
+
+        def _confirm(self, conn, rid: int, f: dict):
+            anchor = f"receipt-{rid}"
+            saved = False
+            try:
+                edits = _parse_edits(f, CONFIRM_EDIT_FIELDS)  # form values the reviewer corrected
+                if edits:
+                    _apply_edits(conn, rid, edits)
+                    conn.commit()  # keep corrections even if approval is refused below
+                    saved = True
                 year, month = int(f["et_year"]), int(f["et_month"])
                 billing.confirm_receipt(
                     conn, rid,
@@ -326,16 +438,24 @@ def make_handler(app: App):
                 conn.commit()
             except BillingError as exc:
                 conn.rollback()
-                return self._redirect("/", f"Receipt #{rid} not confirmed: {exc}", "err")
+                tail = " Your edits were saved." if saved else ""
+                return self._redirect("/", f"Receipt #{rid} not confirmed: {exc}.{tail}", "err", anchor)
             except (KeyError, ValueError) as exc:
                 conn.rollback()
-                return self._redirect("/", f"Invalid input for #{rid}: {exc}", "err")
+                tail = " Your edits were saved." if saved else ""
+                return self._redirect("/", f"Invalid input for #{rid}: {exc}.{tail}", "err", anchor)
             self._redirect("/", f"Receipt #{rid} confirmed.")
 
         def _reject(self, conn, rid: int, f: dict):
             reason = f.get("reason", "")
+            anchor = f"receipt-{rid}"
             if not reason:
-                return self._redirect("/", "Rejection reason required.", "err")
+                return self._redirect("/", "Rejection reason required.", "err", anchor)
+            try:
+                _apply_edits(conn, rid, _parse_edits(f, ("review_notes",)))  # keep typed notes
+            except ValueError as exc:
+                conn.rollback()
+                return self._redirect("/", f"Receipt #{rid} not rejected: {exc}", "err", anchor)
             who = f.get("reviewer") or "unknown"
             cur = conn.execute(
                 "UPDATE receipts SET status='REJECTED', "
