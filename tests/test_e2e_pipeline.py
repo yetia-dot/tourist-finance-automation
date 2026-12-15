@@ -3,22 +3,25 @@ from __future__ import annotations
 
 import inspect
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from app import billing, config, db, extractor, ops, units
+from app import billing, config, db, extractor, ops, seed as seed_module, units
 from app.et_calendar import et_today
 
 # ----------------------------- ADAPTER ------------------------------------
 # Adjust these if your real names differ.
 OCR_CANDIDATES = ("extract_text", "ocr_image", "ocr_text", "extract_pdf_text", "read_receipt_text")
-OCR_TEXT = "Commercial Bank of Ethiopia\nTransfer successful\nAmount: 1,000.00 ETB\nTxn ID: FT26287ABC12\nDate: 13/10/2026"
+# 15 Nov 2026 GC == 2019-03-06 ET (Hidar 2019): first billable month, inside the no-penalty window.
+OCR_TEXT = "Commercial Bank of Ethiopia\nTransfer successful\nAmount: 1,000.00 ETB\nTxn ID: FT26287ABC12\nDate: 15/11/2026"
 CONFIRM_VALUES = {  # passed only if confirm_receipt accepts the parameter
     "unit_no": "101", "unit": "101", "amount": 1000, "amount_etb": 1000,
     "confirmed_by": "tester", "reviewer": "tester", "note": "e2e",
 }
 REVIEW_STATUSES = {"NEEDS_REVIEW", "MISMATCH_CHECK", "DUPLICATE_WARNING"}
+SEED_CANDIDATES = ("seed_units", "seed_roster", "seed")
 # --------------------------------------------------------------------------
 
 
@@ -31,22 +34,8 @@ def _call(fn, *args, **candidates):
 
 
 def _connect_db(db_path: Path) -> sqlite3.Connection:
-    connect = _first(db, ("connect", "get_connection", "get_conn"))
-    params = inspect.signature(connect).parameters
-    has_var_pos = any(p.kind is p.VAR_POSITIONAL for p in params.values())
-    pos_count = sum(
-        1 for p in params.values()
-        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-    )
-    req_count = sum(
-        1 for p in params.values()
-        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty
-    )
-    conn = connect(db_path) if (has_var_pos or pos_count >= 1) and req_count >= 1 else connect()
-    if not isinstance(conn, sqlite3.Connection):
-        conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    return conn
+    """Open the temp database through the real app.db.connect(path) (WAL, row_factory)."""
+    return db.connect(db_path)
 
 
 def _mock_ocr_value(fn, text: str):
@@ -65,6 +54,18 @@ def _first(mod, names):
         if callable(getattr(mod, n, None)):
             return getattr(mod, n)
     raise AttributeError(f"{mod.__name__}: none of {names}")
+
+
+def _find_seed():
+    """Seeding lives in app.seed (seed_units); app.units is only a legacy fallback."""
+    for mod in (seed_module, units):
+        for n in SEED_CANDIDATES:
+            fn = getattr(mod, n, None)
+            if callable(fn):
+                return fn
+    raise AttributeError(
+        f"No seed helper {SEED_CANDIDATES} in {seed_module.__name__} or {units.__name__}"
+    )
 
 
 def _insert(conn, table, **fields):
@@ -97,8 +98,7 @@ def env(tmp_path, monkeypatch):
     init = _first(db, ("init_db", "init_schema", "create_schema", "initialize"))
     _call(init, conn)
 
-    seed = _first(units, ("seed_units", "seed_roster", "seed"))
-    _call(seed, conn)
+    _call(_find_seed(), conn)
 
     # Mock OCR / PDF text everywhere the extractor might read it.
     patched = 0
@@ -117,16 +117,20 @@ def _ingest(env, *, with_context=True):
     conn = env["conn"]
     img = env["receipts"] / "r1.jpg"
     img.write_bytes(b"\xff\xd8fake-jpeg")
+    sent_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     rid = _insert(
         conn, "receipts",
-        file_path=str(img), image_path=str(img), path=str(img),
-        sender_id=111, sender="111", chat_id=-100, message_id=1,
+        chat_id=-100, message_id=1, sender_id=111, sender_name="tester",
+        file_path=str(img),
+        telegram_sent_at=sent_at, telegram_sent_et_date=et_today().iso,
         status="PENDING", linked_text="13/10" if with_context else None,
-        context_text="13/10" if with_context else None,
         unit_no="101",  # unconfirmed hint only
     )
     if with_context:
-        _insert(conn, "messages", sender_id=111, chat_id=-100, message_id=2, text="13/10")
+        _insert(
+            conn, "telegram_messages",
+            chat_id=-100, message_id=2, sender_id=111, text="13/10", sent_at=sent_at,
+        )
     return rid
 
 
@@ -146,6 +150,8 @@ def test_full_pipeline(env):
     row = conn.execute("SELECT * FROM receipts WHERE id=?", (rid,)).fetchone()
     assert row["status"] in REVIEW_STATUSES, row["status"]
     assert row["status"] != "PENDING"
+    assert row["transaction_id"] == "FT26287ABC12" and row["amount"] == 1000.0
+    assert row["paid_et_date"] == "2019-03-06"
 
     # Confirm
     before = conn.execute("SELECT COUNT(*) FROM charges").fetchone()[0]
@@ -162,8 +168,10 @@ def test_full_pipeline(env):
     conn.commit()
     assert conn.execute("SELECT COUNT(*) FROM unpaid_snapshots").fetchone()[0] > 0
 
-    _call(billing.export_unpaid_csv, conn, as_of, dest_dir=env["exports"], out_dir=env["exports"])
-    _call(billing.export_unit_ledger_csv, conn, "101", as_of, unit_no="101", dest_dir=env["exports"], out_dir=env["exports"])
+    # Exports default to config.EXPORTS_DIR, which the fixture points at tmp_path/exports.
+    unpaid_csv = billing.export_unpaid_csv(conn, as_of)
+    ledger_csv = billing.export_unit_ledger_csv(conn, "101", as_of)
+    assert unpaid_csv.parent == env["exports"] and ledger_csv.parent == env["exports"]
     produced = list(env["exports"].rglob("*.csv"))
     assert len(produced) >= 2, produced
     for p in produced:

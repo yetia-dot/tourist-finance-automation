@@ -1,6 +1,7 @@
 import sqlite3
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -48,7 +49,6 @@ Amount: 1,000.00 ETB
 def conn(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "RECEIPTS_DIR", tmp_path)
     monkeypatch.setattr(config, "RECEIVING_ACCOUNT", ACCOUNT)
-    monkeypatch.setattr(config, "TESSERACT_LANGS", "eng+amh")
     monkeypatch.setattr(config, "RECEIVER_NAMES", {
         "Zehara": ("Zehara", "ዘሀራ"),
         "Biniyam": ("Biniyam", "ቢንያም"),
@@ -93,13 +93,32 @@ def fake_pdf(monkeypatch, *pages):
 
     monkeypatch.setattr(extractor.pdfplumber, "open", lambda p: _Pdf())
 
-def fake_ocr(monkeypatch, text, calls=None):
-    def _ocr(img, lang=None, **kw):
-        if calls is not None:
-            calls.append(lang)
-        return text
+class _FakeRapidOCR:
+    """Stands in for rapidocr_onnxruntime.RapidOCR.
 
-    monkeypatch.setattr(extractor.pytesseract, "image_to_string", _ocr)
+    app.extractor calls ``engine(np_array)`` and expects ``(result, elapse)`` where
+    ``result`` is a list of ``[box, text, score]`` items, or ``None`` if no text found.
+    """
+
+    def __init__(self, text=None, error=None, calls=None):
+        self.text, self.error, self.calls = text, error, calls
+
+    def __call__(self, img, *args, **kwargs):
+        if self.calls is not None:
+            self.calls.append(img)
+        if self.error is not None:
+            raise self.error
+        if self.text is None:
+            return None, None
+        box = [[0, 0], [10, 0], [10, 10], [0, 10]]
+        result = [[box, line, 0.99] for line in self.text.splitlines()]
+        return result, [0.0, 0.0, 0.0]
+
+
+def fake_ocr(monkeypatch, text=None, calls=None, error=None):
+    engine = _FakeRapidOCR(text=text, error=error, calls=calls)
+    monkeypatch.setattr(extractor, "_get_ocr_engine", lambda: engine)
+    return engine
 
 
 def test_cbe_pdf_full_parse(conn, tmp_path, monkeypatch):
@@ -116,13 +135,16 @@ def test_cbe_pdf_full_parse(conn, tmp_path, monkeypatch):
     assert r["extracted_text"].startswith("Commercial Bank")
 
 
-def test_telebirr_image_uses_dual_language_ocr(conn, tmp_path, monkeypatch):
+def test_telebirr_image_uses_rapidocr(conn, tmp_path, monkeypatch):
     calls = []
     fake_ocr(monkeypatch, TELEBIRR, calls)
     rid = add(conn, tmp_path, "t.png")
     extractor.process_pending_receipts(conn)
     r = get(conn, rid)
-    assert calls == ["eng+amh"]
+    # RapidOCR is invoked exactly once with a preprocessed RGB numpy image
+    assert len(calls) == 1
+    assert isinstance(calls[0], np.ndarray) and calls[0].ndim == 3 and calls[0].shape[2] == 3
+    assert r["extracted_text"].startswith("telebirr")
     assert r["transaction_id"] == "DCB1X2Y3Z4"
     assert r["amount"] == 2000.0
     assert r["paid_et_date"] == to_et_date(datetime(2025, 3, 14, 9, 15, 42)).iso
@@ -180,18 +202,44 @@ def test_rejected_duplicate_is_ignored(conn, tmp_path, monkeypatch):
     assert get(conn, rid)["status"] == "NEEDS_REVIEW"
 
 
-def test_missing_tesseract_falls_back_to_review(conn, tmp_path, monkeypatch):
-    def boom(*a, **k):
-        raise extractor.pytesseract.TesseractNotFoundError()
-
-    monkeypatch.setattr(extractor.pytesseract, "image_to_string", boom)
+def test_ocr_engine_failure_falls_back_to_review(conn, tmp_path, monkeypatch):
+    # RapidOCR raising at call time (e.g. broken onnxruntime / corrupt model)
+    fake_ocr(monkeypatch, error=RuntimeError("onnxruntime session failed"))
     rid = add(conn, tmp_path, "x.jpg", caption="#305")
     stats = extractor.process_pending_receipts(conn)
     r = get(conn, rid)
     assert stats["NEEDS_REVIEW"] == 1
     assert r["status"] == "NEEDS_REVIEW" and r["extracted_text"] is None
-    assert "tesseract" in r["review_notes"].lower()
+    assert "text extraction failed" in r["review_notes"].lower()
+    assert "onnxruntime session failed" in r["review_notes"]
     assert r["unit_no"] == "305"  # caption hint still resolved
+
+
+def test_ocr_engine_unavailable_falls_back_to_review(conn, tmp_path, monkeypatch):
+    # RapidOCR() cannot even be constructed (missing runtime / model files)
+    def boom():
+        raise ImportError("rapidocr_onnxruntime is not installed")
+
+    monkeypatch.setattr(extractor, "_get_ocr_engine", boom)
+    rid = add(conn, tmp_path, "x.jpg", caption="#305")
+    stats = extractor.process_pending_receipts(conn)
+    r = get(conn, rid)
+    assert stats["NEEDS_REVIEW"] == 1
+    assert r["status"] == "NEEDS_REVIEW" and r["extracted_text"] is None
+    assert "text extraction failed" in r["review_notes"].lower()
+    assert "rapidocr" in r["review_notes"].lower()
+    assert r["unit_no"] == "305"
+
+
+def test_ocr_no_text_detected_falls_back_to_review(conn, tmp_path, monkeypatch):
+    fake_ocr(monkeypatch, text=None)  # RapidOCR returns (None, None) for a blank image
+    rid = add(conn, tmp_path, "blank.png", caption="#305")
+    extractor.process_pending_receipts(conn)
+    r = get(conn, rid)
+    assert r["status"] == "NEEDS_REVIEW" and r["extracted_text"] is None
+    assert "rapidocr detected no text" in r["review_notes"].lower()
+    assert "no text could be extracted" in r["review_notes"].lower()
+    assert r["unit_no"] == "305"
 
 
 def test_multiple_units_not_guessed(conn, tmp_path, monkeypatch):
