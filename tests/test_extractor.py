@@ -1,4 +1,5 @@
 import sqlite3
+from decimal import Decimal
 from types import SimpleNamespace
 
 import numpy as np
@@ -35,6 +36,16 @@ Transaction Number: DCB1X2Y3Z4
 Transaction Time: 2025-03-14 09:15:42
 Credited Party name: Biniyam Tesfaye
 Total Paid Amount: 2,000.00 Birr
+Payment Reason: 305
+"""
+
+TELEBIRR_FEE = """telebirr
+-3,009.00 (ETB)
+Transaction Number: DCB9K8L7M6
+Transaction Time: 2025-03-14 09:15:42
+Credited Party name: Biniyam Tesfaye
+Transferred Amount 3,009.00 Birr
+Service Fee 9.00
 Payment Reason: 305
 """
 
@@ -266,3 +277,81 @@ def test_only_pending_processed_and_missing_file(conn, tmp_path):
     assert sum(stats.values()) == 1
     r = get(conn, rid)
     assert r["status"] == "NEEDS_REVIEW" and r["review_notes"]
+
+
+# ------------------------------------------------- Telebirr: header total - service fee
+
+
+def _run_telebirr(conn, tmp_path, monkeypatch, text, name="tf.png"):
+    fake_ocr(monkeypatch, text)
+    rid = add(conn, tmp_path, name)
+    extractor.process_pending_receipts(conn)
+    return get(conn, rid)
+
+
+def test_telebirr_header_minus_service_fee(conn, tmp_path, monkeypatch):
+    r = _run_telebirr(conn, tmp_path, monkeypatch, TELEBIRR_FEE)
+    assert r["amount"] == 3000.0  # was 9.0 (the fee) before the fix
+    assert r["transaction_id"] == "DCB9K8L7M6"
+    assert r["paid_et_date"] == to_et_date(datetime(2025, 3, 14, 9, 15, 42)).iso
+    assert r["receiver_name"] == "Biniyam" and r["unit_no"] == "305"
+    assert r["status"] == "NEEDS_REVIEW"
+    assert "Amount not found" not in (r["review_notes"] or "")
+
+
+def test_telebirr_header_without_service_fee(conn, tmp_path, monkeypatch):
+    text = TELEBIRR_FEE.replace("Service Fee 9.00\n", "").replace("Transferred Amount 3,009.00 Birr\n", "")
+    r = _run_telebirr(conn, tmp_path, monkeypatch, text)
+    assert r["amount"] == 3009.0  # fee defaults to 0.00
+    assert r["transaction_id"] == "DCB9K8L7M6"
+
+
+def test_telebirr_fee_value_on_next_line(conn, tmp_path, monkeypatch):
+    text = TELEBIRR_FEE.replace("Service Fee 9.00", "Service Fee\n9.00")
+    assert _run_telebirr(conn, tmp_path, monkeypatch, text)["amount"] == 3000.0
+
+
+def test_telebirr_amharic_fee_label_and_plus_header(conn, tmp_path, monkeypatch):
+    text = TELEBIRR_FEE.replace("-3,009.00 (ETB)", "+3,009.00 (ETB)").replace(
+        "Service Fee 9.00", "የአገልግሎት ክፍያ 9.00")
+    assert _run_telebirr(conn, tmp_path, monkeypatch, text)["amount"] == 3000.0
+
+
+def test_telebirr_fee_vat_row_is_not_taken_as_the_fee(conn, tmp_path, monkeypatch):
+    text = TELEBIRR_FEE.replace("Service Fee 9.00", "Service Fee 9.00\nService Fee VAT 1.35")
+    assert _run_telebirr(conn, tmp_path, monkeypatch, text)["amount"] == 3000.0
+
+
+def test_telebirr_fee_not_less_than_header_goes_to_review(conn, tmp_path, monkeypatch):
+    text = TELEBIRR_FEE.replace("-3,009.00 (ETB)", "-9.00 (ETB)")
+    r = _run_telebirr(conn, tmp_path, monkeypatch, text)
+    assert r["amount"] is None  # the fee is never stored as the payment
+    assert r["status"] == "NEEDS_REVIEW"
+    assert "not positive" in r["review_notes"]
+    assert r["transaction_id"] == "DCB9K8L7M6" and r["receiver_name"] == "Biniyam"
+
+
+def test_telebirr_fee_without_header_goes_to_review(conn, tmp_path, monkeypatch):
+    text = TELEBIRR_FEE.replace("-3,009.00 (ETB)\n", "")
+    r = _run_telebirr(conn, tmp_path, monkeypatch, text)
+    assert r["amount"] is None and r["status"] == "NEEDS_REVIEW"
+    assert "header total not found" in r["review_notes"]
+
+
+def test_telebirr_unreadable_fee_goes_to_review(conn, tmp_path, monkeypatch):
+    text = TELEBIRR_FEE.replace("Service Fee 9.00", "Service Fee")
+    r = _run_telebirr(conn, tmp_path, monkeypatch, text)
+    assert r["amount"] is None and "service fee unclear" in r["review_notes"]
+
+
+def test_parse_telebirr_amount_is_exact_decimal():
+    # binary floats would give 100.19999999999999 for 100.30 - 0.10
+    net, notes = extractor.parse_telebirr_amount("telebirr\n-100.30 (ETB)\nService Fee 0.10")
+    assert net == Decimal("100.20") and isinstance(net, Decimal) and notes == []
+    net, _ = extractor.parse_telebirr_amount("telebirr\n-3,009.00 (ETB)\nService Fee: 9.00")
+    assert net == Decimal("3000.00")
+    assert extractor.parse_telebirr_amount("telebirr\n-1,000.00 (ETB)")[0] == Decimal("1000.00")
+
+
+def test_cbe_service_charge_still_ignored_by_generic_path():
+    assert extractor.parse_receipt_amount(CBE) == (1000.0, [])

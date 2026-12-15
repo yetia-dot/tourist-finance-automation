@@ -8,6 +8,7 @@ import sys
 import threading
 from collections import Counter
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import numpy as np
@@ -195,6 +196,118 @@ def parse_amount(text: str) -> float | None:
     return None
 
 
+# ------------------------------------------------------------ Telebirr amount
+# Telebirr slips show a prominent signed header total (e.g. "-3,009.00 (ETB)") that already
+# includes the service fee. The amount we record is header_total - service_fee.
+
+_CENTS = Decimal("0.01")
+_TELEBIRR_MARK = re.compile(r"tele\s*birr|ቴሌብር", re.I)
+_SIGN = r"[-+\u2212\u2013\u2014]"
+_CUR = r"(?:ETB|Birr|ብር)"
+_HEADER_LINE = re.compile(
+    r"^\s*(?P<sign>" + _SIGN + r")?\s*(?P<num>" + _N + r")\s*"
+    r"(?P<cur>\(\s*" + _CUR + r"\s*\)|" + _CUR + r")?\s*$",
+    re.I,
+)
+_HEADER_SCAN_LINES = 10
+_FEE_LABEL = re.compile(
+    r"service\s*(?:fee|charge)|(?<![a-z])fee(?![a-z])|የአገልግሎት\s*ክፍያ|አገልግሎት\s*ክፍያ", re.I
+)
+_FEE_TAX_WORDS = re.compile(r"vat|tax|ቫት|ታክስ", re.I)
+_VALUE_AFTER = re.compile(r"[:\-]?\s*(?:" + _CUR + r"\s*)?" + _N + r"\s*(?:\(?\s*" + _CUR + r"\s*\)?)?\s*$", re.I)
+_VALUE_ONLY = re.compile(r"^\s*(?:" + _CUR + r"\s*)?" + _N + r"\s*(?:\(?\s*" + _CUR + r"\s*\)?)?\s*$", re.I)
+
+
+def _dec(s: str) -> Decimal | None:
+    try:
+        return Decimal(s.replace(",", ""))
+    except InvalidOperation:
+        return None
+
+
+def _find_header_total(lines: list[str]) -> Decimal | None:
+    """First signed/currency-marked standalone amount near the top of the slip (sign stripped)."""
+    for ln in lines[:_HEADER_SCAN_LINES]:
+        m = _HEADER_LINE.match(ln)
+        if m and (m.group("sign") or m.group("cur")):
+            val = _dec(m.group("num"))
+            if val is not None:
+                return val
+    return None
+
+
+def _find_service_fees(lines: list[str]) -> tuple[list[Decimal], bool]:
+    """Return (fee values found, whether any fee label had no readable value)."""
+    fees: list[Decimal] = []
+    unreadable = False
+    for idx, ln in enumerate(lines):
+        lm = _FEE_LABEL.search(ln)
+        if not lm or _FEE_TAX_WORDS.search(ln):
+            continue
+        val_txt = None
+        same = _VALUE_AFTER.match(ln[lm.end():])
+        if same:
+            val_txt = same.group(1)
+        elif idx + 1 < len(lines) and not _FEE_LABEL.search(lines[idx + 1]):
+            nxt = _VALUE_ONLY.match(lines[idx + 1])
+            if nxt:
+                val_txt = nxt.group(1)
+        val = _dec(val_txt) if val_txt else None
+        if val is None:
+            unreadable = True
+        else:
+            fees.append(val)
+    return fees, unreadable
+
+
+def parse_telebirr_amount(text: str) -> tuple[Decimal | None, list[str]]:
+    """Net Telebirr payment = header total - service fee, in exact Decimal.
+
+    Returns (amount or None, notes). None + a note means "send to NEEDS_REVIEW": we never
+    store a fee (or a guess) as the payment amount.
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    header = _find_header_total(lines)
+    fees, fee_unreadable = _find_service_fees(lines)
+
+    if header is None:
+        if fees or fee_unreadable:
+            return None, ["Telebirr header total not found next to a service fee; amount needs manual review."]
+        return None, []  # nothing Telebirr-specific here; caller falls back to generic parsing
+    if fee_unreadable or len(set(fees)) > 1:
+        return None, [
+            f"Telebirr service fee unclear (found {[str(f) for f in fees] or 'unreadable value'}); "
+            f"header total {header.quantize(_CENTS)} not auto-deducted, amount needs manual review."
+        ]
+    fee = fees[0] if fees else Decimal("0.00")
+    net = (header - fee).quantize(_CENTS)
+    if net <= 0:
+        return None, [
+            f"Telebirr amount after fee is not positive (header {header.quantize(_CENTS)} - "
+            f"fee {fee.quantize(_CENTS)} = {net}); amount needs manual review."
+        ]
+    return net, []
+
+
+def _is_telebirr(text: str) -> bool:
+    if _TELEBIRR_MARK.search(text):
+        return True
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    fees, _ = _find_service_fees(lines)
+    return bool(fees) and _find_header_total(lines) is not None
+
+
+def parse_receipt_amount(text: str) -> tuple[float | None, list[str]]:
+    """Amount (as float for the REAL column) plus review notes. Telebirr uses header - fee."""
+    if _is_telebirr(text):
+        net, notes = parse_telebirr_amount(text)
+        if net is not None:
+            return float(net), notes
+        if notes:
+            return None, notes
+    return parse_amount(text), []
+
+
 def _to_dt(kind: str, g: tuple) -> datetime | None:
     try:
         if kind == "ymd":
@@ -230,6 +343,8 @@ def parse_paid_at(text: str) -> datetime | None:
             if dt:
                 hits.append((m.start(), dt))
     return min(hits, key=lambda h: h[0])[1] if hits else None
+
+
 def resolve_receipt_unit(
     text: str | None, caption: str | None, linked_text: str | None, hint: str | None
 ) -> tuple[str | None, list[str]]:
@@ -351,10 +466,11 @@ def process_receipt(conn: sqlite3.Connection, row: dict) -> str:
 
     if text:
         f["transaction_id"] = parse_transaction_id(text)
-        f["amount"] = parse_amount(text)
+        f["amount"], amount_notes = parse_receipt_amount(text)
+        notes += amount_notes
         if not f["transaction_id"]:
             notes.append("Transaction ID not found.")
-        if f["amount"] is None:
+        if f["amount"] is None and not amount_notes:
             notes.append("Amount not found.")
 
         dt = parse_paid_at(text)
